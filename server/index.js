@@ -3,7 +3,7 @@ require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
-const { Pool } = require('pg');
+const { createClient } = require('@supabase/supabase-js');
 const XLSX = require('xlsx');
 const moment = require('moment');
 const { body, validationResult } = require('express-validator');
@@ -40,104 +40,46 @@ app.use(cors(corsOptions));
 
 app.use(express.json());
 
-// Database setup - PostgreSQL (works with Supabase Postgres as well)
-let pool = null;
+// Database setup - Supabase (PostgreSQL via supabase-js and REST)
+const SUPABASE_URL = process.env.DATABASE_URL || process.env.SUPABASE_URL;
+const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY;
 
-// Prefer an explicit SUPABASE_DB_URL if provided, otherwise fall back to DATABASE_URL
-// For Supabase, this should be the **Postgres connection string**, NOT the https:// API URL.
-const DB_URL = process.env.SUPABASE_DB_URL || process.env.DATABASE_URL;
-
-// Check if a DB URL is provided
-if (!DB_URL) {
-  console.error('No database connection string found.');
-  console.error('Please set either SUPABASE_DB_URL (preferred for Supabase) or DATABASE_URL.');
-  console.error('For Supabase, go to: Settings → Database → Connection string → Node.js and copy the postgres:// URL.');
-  console.error('Example: postgres://username:password@host:5432/database');
+if (!SUPABASE_URL) {
+  console.error('SUPABASE_URL / DATABASE_URL is required but not set.');
+  console.error('For Supabase, this should be the https://<project>.supabase.co URL from your project settings.');
   process.exit(1);
 }
 
-// Basic sanity check to help catch using the Supabase HTTP URL by mistake
-if (DB_URL.startsWith('http')) {
-  console.error('The configured database URL starts with "http".');
-  console.error('This looks like the Supabase REST API URL, but the backend expects the Postgres connection string.');
-  console.error('Please update SUPABASE_DB_URL or DATABASE_URL to the postgres:// connection string from Supabase.');
+if (!SUPABASE_SERVICE_KEY) {
+  console.error('SUPABASE_SERVICE_KEY is required but not set.');
+  console.error('Please add your Supabase service role key to the SUPABASE_SERVICE_KEY environment variable.');
   process.exit(1);
 }
 
-console.log('Connecting to PostgreSQL / Supabase Postgres database...');
-try {
-  const masked = DB_URL.replace(/\/\/[^:]+:[^@]+@/, '//***:***@');
-  console.log('Database connection string (masked):', masked);
-} catch {
-  console.log('Database connection string is set (masking failed, but continuing).');
-}
-
-pool = new Pool({
-  connectionString: DB_URL,
-  ssl: {
-    rejectUnauthorized: false,
-    sslmode: 'require'
+console.log('Initializing Supabase client with URL:', SUPABASE_URL);
+const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY, {
+  auth: {
+    persistSession: false,
   },
-  connectionTimeoutMillis: 10000,
-  idleTimeoutMillis: 30000,
-  max: 20
 });
 
-// Test PostgreSQL connection
-pool.query('SELECT NOW()', (err, res) => {
-  if (err) {
-    console.error('Error connecting to PostgreSQL database:', err.message);
-    console.error('Error code:', err.code);
-    console.error('Error detail:', err.detail);
-    console.error('Error hint:', err.hint);
-    console.error('Failed to connect to PostgreSQL. Please check your database configuration.');
-    process.exit(1);
-  } else {
-    console.log('Connected to PostgreSQL database successfully.');
-    console.log('Database time:', res.rows[0].now);
-    initDatabase();
+// Helper function to check weekly booking restriction using Supabase
+const checkWeeklyBookingRestriction = async (phone, slotDate) => {
+  const startOfWeek = moment(slotDate).startOf('week').format('YYYY-MM-DD');
+  const endOfWeek = moment(slotDate).endOf('week').format('YYYY-MM-DD');
+
+  const { count, error } = await supabase
+    .from('bookings')
+    .select('id', { count: 'exact', head: true })
+    .eq('phone', phone)
+    .gte('date', startOfWeek)
+    .lte('date', endOfWeek);
+
+  if (error) {
+    throw error;
   }
-});
 
-// Add error handling for pool
-pool.on('error', (err) => {
-  console.error('Unexpected error on idle client', err);
-  process.exit(-1);
-});
-
-// Initialize PostgreSQL database tables
-function initDatabase() {
-  const createTableQuery = `
-    CREATE TABLE IF NOT EXISTS bookings (
-      id SERIAL PRIMARY KEY,
-      name VARCHAR(255) NOT NULL,
-      phone VARCHAR(20) NOT NULL,
-      purpose VARCHAR(255) NOT NULL,
-      location VARCHAR(255) NOT NULL,
-      date DATE NOT NULL,
-      time_slot TIME NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-  `;
-  
-  pool.query(createTableQuery, (err, res) => {
-    if (err) {
-      console.error('Error creating PostgreSQL table:', err);
-    } else {
-      console.log('PostgreSQL bookings table created or already exists.');
-    }
-  });
-}
-
-// Helper function to check weekly booking restriction
-const checkWeeklyBookingRestriction = (phone, slotDate, callback) => {
-  const query = `SELECT COUNT(*) AS count
-                 FROM bookings
-                 WHERE phone = $1
-                   AND date_trunc('week', date) = date_trunc('week', $2::date)`;
-  const params = [phone, slotDate];
-  
-  pool.query(query, params, callback);
+  return count || 0;
 };
 
 // Validation middleware
@@ -164,7 +106,7 @@ app.get('/api/health', (req, res) => {
 });
 
 // Get available slots for a specific date
-app.get('/api/slots/:date', (req, res) => {
+app.get('/api/slots/:date', async (req, res) => {
   const { date } = req.params;
   
   if (!moment(date, 'YYYY-MM-DD', true).isValid()) {
@@ -177,17 +119,25 @@ app.get('/api/slots/:date', (req, res) => {
     '12:00', '15:00', '15:30', '16:00'
   ];
 
-  // Get booking counts for each slot
-  pool.query('SELECT time_slot::text, COUNT(*) as booking_count FROM bookings WHERE date = $1 GROUP BY time_slot', [date], (err, result) => {
-    if (err) {
+  try {
+    // Get all bookings for the date and aggregate in Node
+    const { data, error } = await supabase
+      .from('bookings')
+      .select('time_slot')
+      .eq('date', date);
+
+    if (error) {
+      console.error('Error fetching bookings for slots:', error);
       return res.status(500).json({ error: 'Database error' });
     }
 
-    // Create a map of slot booking counts
     const slotBookings = {};
-    result.rows.forEach(row => {
-      const timeSlot = row.time_slot.includes(':') ? row.time_slot.substring(0, 5) : row.time_slot;
-      slotBookings[timeSlot] = parseInt(row.booking_count);
+    (data || []).forEach(row => {
+      const timeSlot = (row.time_slot || '').toString().substring(0, 5);
+      if (!slotBookings[timeSlot]) {
+        slotBookings[timeSlot] = 0;
+      }
+      slotBookings[timeSlot] += 1;
     });
 
     // Calculate slot status for each time slot
@@ -198,10 +148,10 @@ app.get('/api/slots/:date', (req, res) => {
       
       return {
         time: slot,
-        bookingCount: bookingCount,
+        bookingCount,
         maxCapacity: 120,
-        isAvailable: isAvailable,
-        isFullyBooked: isFullyBooked,
+        isAvailable,
+        isFullyBooked,
         availableSpots: Math.max(0, 120 - bookingCount)
       };
     });
@@ -215,7 +165,7 @@ app.get('/api/slots/:date', (req, res) => {
       slotStatus: slotStatus.length,
       availableSlots: availableSlots.length,
       fullyBookedSlots: fullyBookedSlots.length,
-      totalBookings: totalBookings,
+      totalBookings,
       maxBookings: 1200
     });
 
@@ -225,14 +175,17 @@ app.get('/api/slots/:date', (req, res) => {
       availableSlots,
       fullyBookedSlots,
       allSlots: timeSlots,
-      totalBookings: totalBookings,
+      totalBookings,
       maxBookings: 1200
     });
-  });
+  } catch (e) {
+    console.error('Unexpected error in /api/slots:', e);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Check if user has already booked this week
-app.get('/api/user/weekly-status', (req, res) => {
+app.get('/api/user/weekly-status', async (req, res) => {
   const { phone, date } = req.query;
   
   if (!phone) {
@@ -240,12 +193,9 @@ app.get('/api/user/weekly-status', (req, res) => {
   }
   
   const slotDate = date && moment(date, 'YYYY-MM-DD', true).isValid() ? date : moment().format('YYYY-MM-DD');
-  checkWeeklyBookingRestriction(phone, slotDate, (err, result) => {
-    if (err) {
-      return res.status(500).json({ error: 'Database error' });
-    }
-    
-    const weeklyBookings = parseInt(result.rows[0].count);
+
+  try {
+    const weeklyBookings = await checkWeeklyBookingRestriction(phone, slotDate);
     const hasBookedThisWeek = weeklyBookings > 0;
     
     res.json({
@@ -256,21 +206,29 @@ app.get('/api/user/weekly-status', (req, res) => {
         ? 'You have already booked a slot this week' 
         : 'You can book a slot this week'
     });
-  });
+  } catch (error) {
+    console.error('Error checking weekly booking restriction:', error);
+    res.status(500).json({ error: 'Database error' });
+  }
 });
 
 // Get overall slot statistics
-app.get('/api/slots/status/overall', (req, res) => {
+app.get('/api/slots/status/overall', async (req, res) => {
   const { date } = req.query;
   const targetDate = date && moment(date, 'YYYY-MM-DD', true).isValid() ? date : moment().format('YYYY-MM-DD');
   
-  // Get bookings count for the specified date
-  pool.query('SELECT COUNT(*) as count FROM bookings WHERE date = $1', [targetDate], (err, result) => {
-    if (err) {
+  try {
+    const { count, error } = await supabase
+      .from('bookings')
+      .select('id', { count: 'exact', head: true })
+      .eq('date', targetDate);
+
+    if (error) {
+      console.error('Error fetching overall slot status:', error);
       return res.status(500).json({ error: 'Database error' });
     }
     
-    const totalBookings = parseInt(result.rows[0].count);
+    const totalBookings = count || 0;
     const maxSlots = 1200; // 1200 total slots per day
     const availableSlots = Math.max(0, maxSlots - totalBookings);
     
@@ -281,11 +239,14 @@ app.get('/api/slots/status/overall', (req, res) => {
       maxSlots,
       utilizationRate: ((totalBookings / maxSlots) * 100).toFixed(1)
     });
-  });
+  } catch (e) {
+    console.error('Unexpected error in /api/slots/status/overall:', e);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Create a new booking
-app.post('/api/bookings', validateBooking, (req, res) => {
+app.post('/api/bookings', validateBooking, async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     return res.status(400).json({ errors: errors.array() });
@@ -293,117 +254,143 @@ app.post('/api/bookings', validateBooking, (req, res) => {
 
   const { name, phone, purpose, location, date, time_slot } = req.body;
 
+  try {
     // Check if slot has capacity
-  pool.query('SELECT COUNT(*) as count FROM bookings WHERE date = $1 AND time_slot = $2', [date, time_slot], (err, result) => {
-    if (err) {
+    const { count: slotCount, error: slotError } = await supabase
+      .from('bookings')
+      .select('id', { count: 'exact', head: true })
+      .eq('date', date)
+      .eq('time_slot', time_slot);
+
+    if (slotError) {
+      console.error('Error checking slot capacity:', slotError);
       return res.status(500).json({ error: 'Database error' });
     }
 
-    const currentBookings = parseInt(result.rows[0].count);
+    const currentBookings = slotCount || 0;
     if (currentBookings >= 120) {
       return res.status(409).json({ error: 'This time slot is fully booked (120/120 capacity reached)' });
     }
 
     // Check weekly booking restriction (one booking per week per user)
-    checkWeeklyBookingRestriction(phone, date, (err, result) => {
-      if (err) {
-        return res.status(500).json({ error: 'Database error' });
-      }
+    const weeklyBookings = await checkWeeklyBookingRestriction(phone, date);
+    if (weeklyBookings > 0) {
+      return res.status(409).json({ error: 'You have already booked a slot this week. Only one booking per week is allowed.' });
+    }
 
-      const weeklyBookings = parseInt(result.rows[0].count);
-      if (weeklyBookings > 0) {
-        return res.status(409).json({ error: 'You have already booked a slot this week. Only one booking per week is allowed.' });
-      }
+    // Check daily booking limit
+    const { count: dailyCount, error: dailyError } = await supabase
+      .from('bookings')
+      .select('id', { count: 'exact', head: true })
+      .eq('date', date);
 
-      // Check daily booking limit
-      pool.query('SELECT COUNT(*) as count FROM bookings WHERE date = $1', [date], (err, result) => {
-        if (err) {
-          return res.status(500).json({ error: 'Database error' });
-        }
+    if (dailyError) {
+      console.error('Error checking daily booking limit:', dailyError);
+      return res.status(500).json({ error: 'Database error' });
+    }
 
-        if (parseInt(result.rows[0].count) >= 1200) {
-          return res.status(409).json({ error: 'Daily booking limit reached (1200 bookings)' });
-        }
+    if ((dailyCount || 0) >= 1200) {
+      return res.status(409).json({ error: 'Daily booking limit reached (1200 bookings)' });
+    }
 
-              // Create booking
-        pool.query(
-          'INSERT INTO bookings (name, phone, purpose, location, date, time_slot) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
-          [name, phone, purpose, location, date, time_slot],
-          (err, result) => {
-            if (err) {
-              return res.status(500).json({ error: 'Failed to create booking' });
-            }
+    // Create booking
+    const { data, error } = await supabase
+      .from('bookings')
+      .insert([
+        { name, phone, purpose, location, date, time_slot }
+      ])
+      .select('id')
+      .single();
 
-            res.status(201).json({
-              id: result.rows[0].id,
-              message: 'Booking created successfully',
-              booking: { name, phone, purpose, location, date, time_slot }
-            });
-          }
-        );
-      });
+    if (error) {
+      console.error('Error creating booking:', error);
+      return res.status(500).json({ error: 'Failed to create booking' });
+    }
+
+    res.status(201).json({
+      id: data.id,
+      message: 'Booking created successfully',
+      booking: { name, phone, purpose, location, date, time_slot }
     });
-  });
+  } catch (e) {
+    console.error('Unexpected error in /api/bookings:', e);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Get all bookings (admin endpoint)
-app.get('/api/admin/bookings', (req, res) => {
+app.get('/api/admin/bookings', async (req, res) => {
   const { startDate, endDate } = req.query;
   
-  let query = 'SELECT * FROM bookings';
-  let params = [];
+  try {
+    let query = supabase.from('bookings').select('*');
   
-  if (startDate && endDate) {
-    query += ' WHERE date BETWEEN $1 AND $2';
-    params = [startDate, endDate];
-  }
+    if (startDate && endDate) {
+      query = query.gte('date', startDate).lte('date', endDate);
+    }
   
-  query += ' ORDER BY date DESC, time_slot ASC';
+    query = query.order('date', { ascending: false }).order('time_slot', { ascending: true });
   
-  pool.query(query, params, (err, result) => {
-    if (err) {
+    const { data, error } = await query;
+
+    if (error) {
+      console.error('Error fetching admin bookings:', error);
       return res.status(500).json({ error: 'Database error' });
     }
-    res.json(result.rows);
-  });
+    res.json(data || []);
+  } catch (e) {
+    console.error('Unexpected error in /api/admin/bookings:', e);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Delete a single booking (admin endpoint)
-app.delete('/api/admin/bookings/:id', (req, res) => {
+app.delete('/api/admin/bookings/:id', async (req, res) => {
   const { id } = req.params;
   
-  if (!id || isNaN(parseInt(id))) {
+  if (!id || isNaN(parseInt(id, 10))) {
     return res.status(400).json({ error: 'Invalid booking ID' });
   }
   
-  // First check if booking exists
-  pool.query('SELECT * FROM bookings WHERE id = $1', [id], (err, result) => {
-    if (err) {
+  try {
+    // First check if booking exists
+    const { data: booking, error: fetchError } = await supabase
+      .from('bookings')
+      .select('*')
+      .eq('id', parseInt(id, 10))
+      .single();
+
+    if (fetchError && fetchError.code !== 'PGRST116') { // PGRST116 = Row not found
+      console.error('Error fetching booking for delete:', fetchError);
       return res.status(500).json({ error: 'Database error' });
     }
     
-    if (result.rows.length === 0) {
+    if (!booking) {
       return res.status(404).json({ error: 'Booking not found' });
     }
     
-    const booking = result.rows[0];
+    const { error: deleteError } = await supabase
+      .from('bookings')
+      .delete()
+      .eq('id', parseInt(id, 10));
+
+    if (deleteError) {
+      console.error('Error deleting booking:', deleteError);
+      return res.status(500).json({ error: 'Failed to delete booking' });
+    }
     
-    // Delete the booking
-    pool.query('DELETE FROM bookings WHERE id = $1', [id], (err, deleteResult) => {
-      if (err) {
-        return res.status(500).json({ error: 'Failed to delete booking' });
-      }
-      
-      res.json({
-        message: 'Booking deleted successfully',
-        deletedBooking: booking
-      });
+    res.json({
+      message: 'Booking deleted successfully',
+      deletedBooking: booking
     });
-  });
+  } catch (e) {
+    console.error('Unexpected error in DELETE /api/admin/bookings/:id:', e);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Delete multiple bookings (admin endpoint)
-app.delete('/api/admin/bookings', (req, res) => {
+app.delete('/api/admin/bookings', async (req, res) => {
   const { ids } = req.body;
   
   if (!ids || !Array.isArray(ids) || ids.length === 0) {
@@ -411,55 +398,71 @@ app.delete('/api/admin/bookings', (req, res) => {
   }
   
   // Validate all IDs are numbers
-  const validIds = ids.filter(id => !isNaN(parseInt(id)));
+  const validIds = ids
+    .map(id => parseInt(id, 10))
+    .filter(id => !isNaN(id));
+
   if (validIds.length !== ids.length) {
     return res.status(400).json({ error: 'Invalid booking ID format' });
   }
   
-  // Get bookings before deletion for response
-  pool.query('SELECT * FROM bookings WHERE id = ANY($1)', [validIds], (err, result) => {
-    if (err) {
+  try {
+    // Get bookings before deletion for response
+    const { data: bookingsToDelete, error: fetchError } = await supabase
+      .from('bookings')
+      .select('*')
+      .in('id', validIds);
+
+    if (fetchError) {
+      console.error('Error fetching bookings for bulk delete:', fetchError);
       return res.status(500).json({ error: 'Database error' });
     }
     
-    const bookingsToDelete = result.rows;
+    const { error: deleteError, count } = await supabase
+      .from('bookings')
+      .delete({ count: 'exact' })
+      .in('id', validIds);
+
+    if (deleteError) {
+      console.error('Error deleting bookings:', deleteError);
+      return res.status(500).json({ error: 'Failed to delete bookings' });
+    }
     
-    // Delete the bookings
-    pool.query('DELETE FROM bookings WHERE id = ANY($1)', [validIds], (err, deleteResult) => {
-      if (err) {
-        return res.status(500).json({ error: 'Failed to delete bookings' });
-      }
-      
-      res.json({
-        message: `${deleteResult.rowCount} booking(s) deleted successfully`,
-        deletedBookings: bookingsToDelete,
-        deletedCount: deleteResult.rowCount
-      });
+    res.json({
+      message: `${count || 0} booking(s) deleted successfully`,
+      deletedBookings: bookingsToDelete || [],
+      deletedCount: count || 0
     });
-  });
+  } catch (e) {
+    console.error('Unexpected error in DELETE /api/admin/bookings:', e);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Export bookings to Excel
-app.get('/api/admin/export', (req, res) => {
+app.get('/api/admin/export', async (req, res) => {
   const { startDate, endDate } = req.query;
   
-  let query = 'SELECT * FROM bookings';
-  let params = [];
+  try {
+    let query = supabase.from('bookings').select('*');
+
+    if (startDate && endDate) {
+      query = query.gte('date', startDate).lte('date', endDate);
+    }
   
-  if (startDate && endDate) {
-    query += ' WHERE date BETWEEN $1 AND $2';
-    params = [startDate, endDate];
-  }
+    query = query.order('date', { ascending: false }).order('time_slot', { ascending: true });
   
-  query += ' ORDER BY date DESC, time_slot ASC';
-  
-  pool.query(query, params, (err, result) => {
-    if (err) {
+    const { data, error } = await query;
+
+    if (error) {
+      console.error('Error fetching bookings for export:', error);
       return res.status(500).json({ error: 'Database error' });
     }
 
+    const rows = data || [];
+
     // Transform data for Excel
-    const excelData = result.rows.map(row => ({
+    const excelData = rows.map(row => ({
       'ID': row.id,
       'Name': row.name,
       'Phone': row.phone,
@@ -487,32 +490,43 @@ app.get('/api/admin/export', (req, res) => {
     // Write to buffer and send
     const buffer = XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
     res.send(buffer);
-  });
+  } catch (e) {
+    console.error('Unexpected error in /api/admin/export:', e);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Get booking statistics
-app.get('/api/admin/stats', (req, res) => {
+app.get('/api/admin/stats', async (req, res) => {
   const { date } = req.query;
   
-  let query = 'SELECT COUNT(*) as total FROM bookings';
-  let params = [];
-  
-  if (date) {
-    query += ' WHERE date = $1';
-    params = [date];
-  }
-  
-  pool.query(query, params, (err, result) => {
-    if (err) {
+  try {
+    let query = supabase
+      .from('bookings')
+      .select('id', { count: 'exact', head: true });
+
+    if (date) {
+      query = query.eq('date', date);
+    }
+
+    const { count, error } = await query;
+
+    if (error) {
+      console.error('Error fetching booking stats:', error);
       return res.status(500).json({ error: 'Database error' });
     }
     
-         res.json({
-       totalBookings: parseInt(result.rows[0].total),
-       maxBookings: 1200,
-       availableBookings: 1200 - parseInt(result.rows[0].total)
-     });
-  });
+    const total = count || 0;
+
+    res.json({
+      totalBookings: total,
+      maxBookings: 1200,
+      availableBookings: 1200 - total
+    });
+  } catch (e) {
+    console.error('Unexpected error in /api/admin/stats:', e);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 // Root route handler
@@ -551,12 +565,6 @@ app.listen(PORT, () => {
 
 // Graceful shutdown
 process.on('SIGINT', () => {
-  pool.end((err) => {
-    if (err) {
-      console.error('Error closing PostgreSQL database pool:', err);
-    } else {
-      console.log('PostgreSQL database pool closed.');
-    }
-  });
+  console.log('Shutting down server...');
   process.exit(0);
 }); 
