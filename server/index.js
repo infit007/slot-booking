@@ -40,23 +40,40 @@ app.use(cors(corsOptions));
 
 app.use(express.json());
 
-// Database setup - PostgreSQL only
+// Database setup - PostgreSQL (works with Supabase Postgres as well)
 let pool = null;
-let usePostgreSQL = true;
 
-// Check if DATABASE_URL is provided
-if (!process.env.DATABASE_URL) {
-  console.error('DATABASE_URL environment variable is required!');
-  console.error('Please set your Render PostgreSQL database URL as an environment variable.');
-  console.error('Example: DATABASE_URL=postgresql://username:password@hostname:port/database');
+// Prefer an explicit SUPABASE_DB_URL if provided, otherwise fall back to DATABASE_URL
+// For Supabase, this should be the **Postgres connection string**, NOT the https:// API URL.
+const DB_URL = process.env.SUPABASE_DB_URL || process.env.DATABASE_URL;
+
+// Check if a DB URL is provided
+if (!DB_URL) {
+  console.error('No database connection string found.');
+  console.error('Please set either SUPABASE_DB_URL (preferred for Supabase) or DATABASE_URL.');
+  console.error('For Supabase, go to: Settings → Database → Connection string → Node.js and copy the postgres:// URL.');
+  console.error('Example: postgres://username:password@host:5432/database');
   process.exit(1);
 }
 
-console.log('Connecting to PostgreSQL database...');
-console.log('DATABASE_URL (masked):', process.env.DATABASE_URL.replace(/\/\/[^:]+:[^@]+@/, '//***:***@'));
+// Basic sanity check to help catch using the Supabase HTTP URL by mistake
+if (DB_URL.startsWith('http')) {
+  console.error('The configured database URL starts with "http".');
+  console.error('This looks like the Supabase REST API URL, but the backend expects the Postgres connection string.');
+  console.error('Please update SUPABASE_DB_URL or DATABASE_URL to the postgres:// connection string from Supabase.');
+  process.exit(1);
+}
+
+console.log('Connecting to PostgreSQL / Supabase Postgres database...');
+try {
+  const masked = DB_URL.replace(/\/\/[^:]+:[^@]+@/, '//***:***@');
+  console.log('Database connection string (masked):', masked);
+} catch {
+  console.log('Database connection string is set (masking failed, but continuing).');
+}
 
 pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: DB_URL,
   ssl: {
     rejectUnauthorized: false,
     sslmode: 'require'
