@@ -2,6 +2,8 @@
 require('dotenv').config();
 
 const express = require('express');
+const crypto = require('crypto');
+const rateLimit = require('express-rate-limit');
 const cors = require('cors');
 const { Pool, types } = require('pg');
 const XLSX = require('xlsx');
@@ -15,6 +17,9 @@ types.setTypeParser(1082, (val) => val);
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+
+// Trust first proxy (Vercel) so express-rate-limit reads real client IP from X-Forwarded-For
+app.set('trust proxy', 1);
 
 // Default slot configuration (used as fallback if slot_configs row is absent)
 const DEFAULT_TIME_SLOTS = [
@@ -550,8 +555,208 @@ app.post('/api/bookings', requireDb, validateBooking, async (req, res) => {
   }
 });
 
+// ============================================================================
+// Admin Authentication (PostgreSQL auth.users + public.admin_users + HMAC token)
+// Uses ONLY DATABASE_URL (pg.Pool) and SESSION_SECRET — no external HTTP calls.
+// ============================================================================
+let SESSION_SECRET = (process.env.SESSION_SECRET || '').trim();
+if (!SESSION_SECRET) {
+  SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+  console.warn('[AUTH WARN] SESSION_SECRET is not set. Using an ephemeral secret (set SESSION_SECRET in Vercel for persistent sessions across cold starts).');
+}
+
+const ADMIN_TOKEN_TTL_SECONDS = Math.max(
+  300,
+  parseInt(process.env.ADMIN_TOKEN_TTL_SECONDS || String(8 * 60 * 60), 10) || 8 * 60 * 60
+);
+
+// Brute-force protection: max 5 login attempts per 15 minutes per IP
+const adminLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: {
+    error: 'Too many login attempts. Please try again in 15 minutes.',
+  },
+});
+
+const signAdminToken = (user) => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = {
+    sub: user.user_id,
+    email: user.email,
+    role: 'admin',
+    iat: nowSec,
+    exp: nowSec + ADMIN_TOKEN_TTL_SECONDS,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const signature = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encodedPayload)
+    .digest('base64url');
+
+  return {
+    token: `${encodedPayload}.${signature}`,
+    expiresAt: new Date(payload.exp * 1000).toISOString(),
+  };
+};
+
+const verifyAdminToken = (token) => {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+
+  const [encodedPayload, providedSig] = parts;
+  if (!encodedPayload || !providedSig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(encodedPayload)
+    .digest();
+  const providedSigBuf = Buffer.from(providedSig, 'base64url');
+
+  if (expectedSig.length !== providedSigBuf.length) return null;
+  if (!crypto.timingSafeEqual(expectedSig, providedSigBuf)) return null;
+
+  try {
+    const payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8'));
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      !payload ||
+      payload.role !== 'admin' ||
+      !payload.sub ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec
+    ) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+};
+
+const isAuthorizedAdmin = async (userId) => {
+  const { rows } = await pool.query(
+    'SELECT user_id, email FROM public.admin_users WHERE user_id = $1::uuid AND is_active = true LIMIT 1',
+    [userId]
+  );
+  return rows[0] || null;
+};
+
+const verifyAdminCredentials = async (email, password) => {
+  const queryWithFn = (cryptFn) =>
+    pool.query(
+      `SELECT
+         u.id AS user_id,
+         u.email,
+         (u.encrypted_password = ${cryptFn}($2, u.encrypted_password)) AS password_ok
+       FROM auth.users u
+       INNER JOIN public.admin_users a ON a.user_id = u.id
+       WHERE lower(u.email) = lower($1)
+         AND a.is_active = true
+       LIMIT 1`,
+      [email, password]
+    );
+
+  try {
+    const { rows } = await queryWithFn('crypt');
+    return rows[0] || null;
+  } catch (err) {
+    // On Supabase, pgcrypto lives in the `extensions` schema if not on search_path
+    if (err?.code === '42883') {
+      const { rows } = await queryWithFn('extensions.crypt');
+      return rows[0] || null;
+    }
+    throw err;
+  }
+};
+
+const requireAdminAuth = async (req, res, next) => {
+  if (!pool) {
+    console.error('[DB UNAVAILABLE]', req.method, req.originalUrl, dbConfigError);
+    return res.status(503).json({
+      error: 'Database service is not configured on the server.',
+      details: dbConfigError,
+    });
+  }
+
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+
+  const token = authHeader.slice(7).trim();
+  const payload = verifyAdminToken(token);
+  if (!payload) {
+    return res.status(401).json({ error: 'Invalid or expired session token.' });
+  }
+
+  try {
+    const adminRecord = await isAuthorizedAdmin(payload.sub);
+    if (!adminRecord) {
+      return res.status(403).json({ error: 'Access denied. Account is not an active admin.' });
+    }
+
+    req.admin = { id: adminRecord.user_id, email: adminRecord.email };
+    return next();
+  } catch (err) {
+    return handleDbError(res, 'requireAdminAuth', err);
+  }
+};
+
+// Admin login endpoint (rate-limited: 5 attempts / 15 min per IP)
+app.post(
+  '/api/admin/login',
+  adminLoginLimiter,
+  [
+    body('email').optional().trim().isString(),
+    body('username').optional().trim().isString(),
+    body('password').isString().notEmpty().withMessage('Password is required'),
+  ],
+  async (req, res) => {
+    if (!pool) {
+      return res.status(503).json({
+        error: 'Database service is not configured on the server.',
+        details: dbConfigError,
+      });
+    }
+
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+
+    const email = String(req.body.email || req.body.username || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
+
+    try {
+      const adminRow = await verifyAdminCredentials(email, password);
+      if (!adminRow || !adminRow.password_ok) {
+        return res.status(401).json({ error: 'Invalid email or password' });
+      }
+
+      const { token, expiresAt } = signAdminToken(adminRow);
+      return res.json({
+        token,
+        expiresAt,
+        user: {
+          email: adminRow.email,
+        },
+      });
+    } catch (err) {
+      return handleDbError(res, 'POST /api/admin/login', err);
+    }
+  }
+);
+
 // Get all bookings (admin endpoint)
-app.get('/api/admin/bookings', requireDb, async (req, res) => {
+app.get('/api/admin/bookings', requireAdminAuth, requireDb, async (req, res) => {
   const { startDate, endDate } = req.query;
 
   try {
@@ -582,7 +787,7 @@ app.get('/api/admin/bookings', requireDb, async (req, res) => {
 });
 
 // Delete a single booking (admin endpoint)
-app.delete('/api/admin/bookings/:id', requireDb, async (req, res) => {
+app.delete('/api/admin/bookings/:id', requireAdminAuth, requireDb, async (req, res) => {
   const parsedId = parseInt(req.params.id, 10);
 
   if (Number.isNaN(parsedId)) {
@@ -611,7 +816,7 @@ app.delete('/api/admin/bookings/:id', requireDb, async (req, res) => {
 });
 
 // Delete multiple bookings (admin endpoint)
-app.delete('/api/admin/bookings', requireDb, async (req, res) => {
+app.delete('/api/admin/bookings', requireAdminAuth, requireDb, async (req, res) => {
   const { ids } = req.body;
 
   if (!ids || !Array.isArray(ids) || ids.length === 0) {
@@ -642,7 +847,7 @@ app.delete('/api/admin/bookings', requireDb, async (req, res) => {
 });
 
 // Export bookings to Excel
-app.get('/api/admin/export', requireDb, async (req, res) => {
+app.get('/api/admin/export', requireAdminAuth, requireDb, async (req, res) => {
   const { startDate, endDate } = req.query;
 
   try {
@@ -694,7 +899,7 @@ app.get('/api/admin/export', requireDb, async (req, res) => {
 });
 
 // Get booking statistics
-app.get('/api/admin/stats', requireDb, async (req, res) => {
+app.get('/api/admin/stats', requireAdminAuth, requireDb, async (req, res) => {
   const { date } = req.query;
 
   try {
@@ -727,7 +932,7 @@ app.get('/api/admin/stats', requireDb, async (req, res) => {
 });
 
 // Read slot configuration (admin)
-app.get('/api/admin/config', requireDb, async (req, res) => {
+app.get('/api/admin/config', requireAdminAuth, requireDb, async (req, res) => {
   try {
     const { rows } = await pool.query(
       'SELECT id, daily_capacity, slot_capacity, time_slots, updated_at FROM public.slot_configs WHERE id = $1 LIMIT 1',
@@ -749,6 +954,7 @@ app.get('/api/admin/config', requireDb, async (req, res) => {
 // Update slot configuration (admin)
 app.put(
   '/api/admin/config',
+  requireAdminAuth,
   requireDb,
   [
     body('daily_capacity').isInt({ min: 1 }).withMessage('daily_capacity must be a positive integer'),

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import DatePicker from 'react-datepicker';
-import { bookingAPI } from '../services/api';
+import { bookingAPI, getAdminToken, setAdminToken, clearAdminToken } from '../services/api';
 import { toast } from 'react-hot-toast';
 import { 
   BarChart3, 
@@ -45,35 +45,50 @@ const AdminPanel = () => {
   const [isDeleting, setIsDeleting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
-  // Default admin credentials
-  const DEFAULT_USERNAME = 'Slog_admin';
-  const DEFAULT_PASSWORD = 'slog5496@';
+  const handleUnauthorized = useCallback((error) => {
+    const status = error?.response?.status;
+    if (status === 401 || status === 403) {
+      clearAdminToken();
+      setIsAuthenticated(false);
+      setBookings([]);
+      setStats(null);
+      setSelectedBookings([]);
+      toast.error(error.response?.data?.error || 'Session expired. Please log in again.');
+      return true;
+    }
+    return false;
+  }, []);
 
   const handleLogin = async (e) => {
     e.preventDefault();
     setIsLoggingIn(true);
-    
+
     try {
-      // Simple authentication check
-      if (loginForm.username === DEFAULT_USERNAME && loginForm.password === DEFAULT_PASSWORD) {
-        setIsAuthenticated(true);
-        toast.success('Login successful!');
-        // Store authentication in localStorage for persistence
-        localStorage.setItem('adminAuthenticated', 'true');
-      } else {
-        toast.error('Invalid username or password');
+      const response = await bookingAPI.adminLogin(loginForm.username.trim(), loginForm.password);
+      const token = response.data?.token;
+      if (!token) {
+        toast.error('Login failed: missing session token');
+        return;
       }
+
+      setAdminToken(token);
+      setIsAuthenticated(true);
+      setLoginForm((prev) => ({ ...prev, password: '' }));
+      toast.success('Login successful!');
     } catch (error) {
-      toast.error('Login failed');
-      console.error('Login error:', error);
+      const message = error.response?.data?.error || 'Invalid username or password';
+      toast.error(message);
     } finally {
       setIsLoggingIn(false);
     }
   };
 
   const handleLogout = () => {
+    clearAdminToken();
     setIsAuthenticated(false);
-    localStorage.removeItem('adminAuthenticated');
+    setBookings([]);
+    setStats(null);
+    setSelectedBookings([]);
     toast.success('Logged out successfully');
   };
 
@@ -85,10 +100,10 @@ const AdminPanel = () => {
     }));
   };
 
-  // Check if already authenticated on component mount
+  // Restore token on mount if present
   useEffect(() => {
-    const isAuth = localStorage.getItem('adminAuthenticated') === 'true';
-    setIsAuthenticated(isAuth);
+    const token = getAdminToken();
+    setIsAuthenticated(Boolean(token));
   }, []);
 
   const fetchBookings = useCallback(async () => {
@@ -100,28 +115,31 @@ const AdminPanel = () => {
       const response = await bookingAPI.getAllBookings(start, end);
       setBookings(response.data);
     } catch (error) {
-      toast.error('Failed to fetch bookings');
+      if (!handleUnauthorized(error)) {
+        toast.error('Failed to fetch bookings');
+      }
       console.error('Error fetching bookings:', error);
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate]);
+  }, [startDate, endDate, handleUnauthorized]);
+
+  const fetchStats = useCallback(async () => {
+    try {
+      const response = await bookingAPI.getStats();
+      setStats(response.data);
+    } catch (error) {
+      handleUnauthorized(error);
+      console.error('Error fetching stats:', error);
+    }
+  }, [handleUnauthorized]);
 
   useEffect(() => {
     if (isAuthenticated) {
       fetchBookings();
       fetchStats();
     }
-  }, [fetchBookings, isAuthenticated]);
-
-  const fetchStats = async () => {
-    try {
-      const response = await bookingAPI.getStats();
-      setStats(response.data);
-    } catch (error) {
-      console.error('Error fetching stats:', error);
-    }
-  };
+  }, [fetchBookings, fetchStats, isAuthenticated]);
 
   const handleExport = async () => { 
     try {
@@ -142,7 +160,9 @@ const AdminPanel = () => {
       
       toast.success('Bookings exported successfully!');
     } catch (error) {
-      toast.error('Failed to export bookings');
+      if (!handleUnauthorized(error)) {
+        toast.error('Failed to export bookings');
+      }
       console.error('Error exporting bookings:', error);
     }
   };
@@ -202,8 +222,10 @@ const AdminPanel = () => {
       fetchBookings();
       fetchStats();
     } catch (error) {
-      const errorMessage = error.response?.data?.error || 'Failed to delete bookings';
-      toast.error(errorMessage);
+      if (!handleUnauthorized(error)) {
+        const errorMessage = error.response?.data?.error || 'Failed to delete bookings';
+        toast.error(errorMessage);
+      }
     } finally {
       setIsDeleting(false);
     }
@@ -221,8 +243,10 @@ const AdminPanel = () => {
       fetchBookings();
       fetchStats();
     } catch (error) {
-      const errorMessage = error.response?.data?.error || 'Failed to delete booking';
-      toast.error(errorMessage);
+      if (!handleUnauthorized(error)) {
+        const errorMessage = error.response?.data?.error || 'Failed to delete booking';
+        toast.error(errorMessage);
+      }
     } finally {
       setIsDeleting(false);
     }
@@ -246,17 +270,18 @@ const AdminPanel = () => {
             <div className="space-y-4">
               <div>
                 <label htmlFor="username" className="block text-sm font-medium text-gray-700">
-                  Username
+                  Admin Email
                 </label>
                 <input
                   id="username"
                   name="username"
-                  type="text"
+                  type="email"
+                  autoComplete="email"
                   required
                   value={loginForm.username}
                   onChange={handleInputChange}
                   className="mt-1 input-field"
-                  placeholder="Enter username"
+                  placeholder="Enter admin email"
                 />
               </div>
               
