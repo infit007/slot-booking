@@ -43,7 +43,6 @@ const AdminPanel = () => {
   const [selectedBooking, setSelectedBooking] = useState(null);
   const [selectedBookings, setSelectedBookings] = useState([]);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
   const handleUnauthorized = useCallback((error) => {
     const status = error?.response?.status;
