@@ -59,9 +59,14 @@ npx supabase db push
 - On the backend, call `supabase.rpc('create_booking_atomic', ...)` and fall back to explicit `COUNT` + `INSERT` only if the RPC function does not yet exist (`PGRST202` / `42883`).
 
 ### Row Level Security (RLS)
-- Enable RLS on `public.bookings` and `public.slot_configs`.
-- The backend uses `SUPABASE_SERVICE_KEY`, which bypasses RLS automatically.
-- Allow read-only access on `public.slot_configs` if ever queried publicly; deny anonymous (`anon`) direct reads/writes on `public.bookings` to protect user PII (`name`, `phone`).
+- Enable RLS on `public.bookings`, `public.slot_configs`, and `public.admin_users`.
+- The backend connects solely via `DATABASE_URL` (`pg.Pool`), requiring **only `DATABASE_URL` and `SESSION_SECRET`** on the server (no `SUPABASE_URL`, `SUPABASE_ANON_KEY`, or `SUPABASE_SERVICE_KEY` needed).
+- Allow read-only access on `public.slot_configs` if ever queried publicly; deny anonymous (`anon`) and `authenticated` direct reads/writes on `public.bookings` and `public.admin_users` to protect PII and admin allowlist data.
+
+### Admin Authentication (`pg` + `crypt` + HMAC-SHA256)
+- Authenticate admins directly in Postgres by joining `auth.users` with `public.admin_users` (`is_active = true`) and checking `u.encrypted_password = crypt($2, u.encrypted_password)` (fall back to `extensions.crypt` on `42883`).
+- Issue an HMAC-SHA256 signed token with `SESSION_SECRET` (default 8h TTL) and protect `POST /api/admin/login` with `express-rate-limit` (5 attempts / 15 min per IP, HTTP `429`).
+- Verify the HMAC token locally in `requireAdminAuth` and re-check `public.admin_users.is_active = true` via `pg.Pool` so deactivated admins lose access immediately.
 
 ### Structured Server-Side DB Error Logging
 ```js
