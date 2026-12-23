@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { X, Download, CheckCircle, RefreshCw } from 'lucide-react';
 import moment from 'moment';
@@ -10,11 +10,14 @@ const QRCodeModal = ({ isOpen, onClose, bookingData, isUserView = false }) => {
   const [isLoading, setIsLoading] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
 
-    // Fetch slot status
-  const fetchSlotStatus = async () => {
+  const bookingDate = bookingData?.date;
+
+  // Fetch slot status
+  const fetchSlotStatus = useCallback(async () => {
+    if (!bookingDate) return;
     try {
       setIsLoading(true);
-      const selectedDateStr = moment(bookingData.date).format('YYYY-MM-DD');
+      const selectedDateStr = moment(bookingDate).format('YYYY-MM-DD');
       const response = await bookingAPI.getSlotStatus(selectedDateStr);
       const { availableSlots, maxSlots } = response.data;
       
@@ -29,16 +32,16 @@ const QRCodeModal = ({ isOpen, onClose, bookingData, isUserView = false }) => {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [bookingDate]);
 
   // Fetch slot status on component mount and every 30 seconds
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && bookingDate) {
       fetchSlotStatus();
       const interval = setInterval(fetchSlotStatus, 30000); // Update every 30 seconds
       return () => clearInterval(interval);
     }
-  }, [isOpen]);
+  }, [isOpen, bookingDate, fetchSlotStatus]);
 
   // Early return after all hooks
   if (!isOpen || !bookingData) return null;
