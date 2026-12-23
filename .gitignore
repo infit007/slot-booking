@@ -6,6 +6,9 @@ node_modules/
 client/build/
 client/dist/
 
+# Supabase local temp state
+supabase/.temp/
+
 # Database files
 server/*.db
 server/*.sqlite
