@@ -1,0 +1,17 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Run every 6 hours to prevent Supabase free-tier auto-pausing
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping /api/health endpoint
+        run: |
+          curl --fail --silent --show-error --max-time 20 \
+            https://slot-booking-lime.vercel.app/api/health
+          echo ""
