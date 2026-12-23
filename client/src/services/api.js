@@ -15,10 +15,24 @@ const api = axios.create({
   timeout: 10000, // 10 second timeout
 });
 
-// Request interceptor for logging
+const ADMIN_TOKEN_KEY = 'adminToken';
+
+export const getAdminToken = () => localStorage.getItem(ADMIN_TOKEN_KEY);
+export const setAdminToken = (token) => localStorage.setItem(ADMIN_TOKEN_KEY, token);
+export const clearAdminToken = () => localStorage.removeItem(ADMIN_TOKEN_KEY);
+
+// Request interceptor for logging and attaching admin bearer token
 api.interceptors.request.use(
   (config) => {
-    console.log('API Request:', config.method?.toUpperCase(), config.url);
+    const url = config.url || '';
+    if (url.startsWith('/admin/') && url !== '/admin/login') {
+      const token = getAdminToken();
+      if (token) {
+        config.headers = config.headers || {};
+        config.headers.Authorization = `Bearer ${token}`;
+      }
+    }
+    console.log('API Request:', config.method?.toUpperCase(), url);
     return config;
   },
   (error) => {
@@ -69,6 +83,9 @@ export const bookingAPI = {
   // Create a new booking
   createBooking: (bookingData) => api.post('/bookings', bookingData),
   
+  // Admin login
+  adminLogin: (username, password) => api.post('/admin/login', { username, password }),
+
   // Get all bookings (admin)
   getAllBookings: (startDate, endDate) => {
     const params = {};

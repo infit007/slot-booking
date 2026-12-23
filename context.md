@@ -5,15 +5,14 @@
 ---
 
 ## Current Status
-- **GitHub Issue:** #1 — https://github.com/infit007/slot-booking/issues/1
-- **Active Branch:** `fix/1-schema-api-and-polling` (`main` untouched)
-- **Phase:** Backend migrated from `@supabase/supabase-js` to direct PostgreSQL (`pg.Pool` + `DATABASE_URL` for Supavisor Transaction Pooler `:6543`). Local build & verification complete with zero errors.
-- **Root Cause Fixed:**
-  1. Added idempotent `server/sql/schema.sql` and synced Supabase CLI migration `supabase/migrations/20261223234500_initial_schema.sql` to initialize `public.slot_configs`, `public.bookings`, indexes, RLS policies, and the atomic `public.create_booking_atomic` RPC function.
-  2. Updated `vercel.json` to route `/api/*` requests to `server/index.js` (`@vercel/node`) while serving `client/build` (`@vercel/static-build`) and SPA fallback `/index.html`.
-  3. Migrated `server/index.js` from `@supabase/supabase-js` to direct PostgreSQL (`pg.Pool` with `max: 3`, `idleTimeoutMillis: 10000`, `connectionTimeoutMillis: 10000`, SSL for non-localhost, no named prepared statements, `DATE` OID 1082 kept as `'YYYY-MM-DD'`), safe `DATABASE_URL` validation (returns `503` instead of `process.exit(1)`), real DB query on `GET /api/health`, structured DB error logging (`code`, `message`, `detail`, `hint`), atomic RPC booking creation with advisory-locked transaction fallback, and `/api/admin/config` endpoints.
-  4. Updated `client/src/components/BookingInterface.js` and `client/src/config.js` to align time slots (10 fixed slots), replace overlapping 30s intervals with safe chained polling + error backoff/pause after 3 consecutive failures, remove hardcoded `985` fallback, debounce weekly phone checks, normalize phone input, and show clear error/retry states.
-  5. Updated `render.yaml` to use `DATABASE_URL` (`sync: false`) with no hardcoded secret.
+- **Active Branch:** `fix/2-admin-auth` (branched from `main` after PR #2 merged Issue #1 fixes)
+- **Phase:** Admin auth uses **ONLY `DATABASE_URL` (`pg.Pool`) + `SESSION_SECRET`** — no `SUPABASE_URL`, no `SUPABASE_ANON_KEY`, no external HTTP fetch calls.
+- **Completed:**
+  1. Removed hardcoded credentials from `client/src/components/AdminPanel.js` and updated login field to Admin Email.
+  2. Added `public.admin_users` table migration (`supabase/migrations/20261224004200_admin_users.sql` + synced into `server/sql/schema.sql`) linked to `auth.users(id)` with RLS deny-all for `anon`/`authenticated`.
+  3. Installed `express-rate-limit` in `server/` and protected `POST /api/admin/login` (5 req / 15 min per IP, HTTP `429`, `app.set('trust proxy', 1)`).
+  4. `POST /api/admin/login` verifies passwords directly in Postgres using `crypt($2, u.encrypted_password)` (with `extensions.crypt` fallback) joined against `public.admin_users` (`is_active = true`), and issues an HMAC-SHA256 token signed with `SESSION_SECRET`.
+  5. `requireAdminAuth` verifies the HMAC token locally and re-checks `public.admin_users.is_active = true` via `pool.query(...)`.
 
 ---
 
@@ -47,13 +46,15 @@
 ## Environment Variables Required
 
 ### Vercel (Serverless API & Build)
-- `DATABASE_URL` — PostgreSQL connection string from **Supabase → Connect → Transaction pooler (port 6543)** (`postgresql://...`, IPv4-compatible for Vercel serverless)
+- `DATABASE_URL` — PostgreSQL connection string from **Supabase → Connect → Transaction pooler (port 6543)** (`postgresql://...`, IPv4-compatible for Vercel serverless). **Only DB variable required.**
+- `SESSION_SECRET` — Strong random secret for HMAC-SHA256 admin session tokens (persistent across cold starts; e.g. `openssl rand -hex 32`)
+- `ADMIN_TOKEN_TTL_SECONDS` *(optional)* — Token TTL in seconds (default `28800` / 8 hours)
 - `NODE_ENV` — `production`
 - `CORS_ORIGIN` *(optional)* — Comma-separated extra allowed origins
 - `REACT_APP_API_URL` *(optional)* — Defaults to `/api` for same-origin Vercel deployment
 
 ### Local Development
-- `server/.env`: `DATABASE_URL` (Supabase Transaction pooler `:6543` or local Postgres), `PORT=5000`, `NODE_ENV=development`
+- `server/.env`: `DATABASE_URL`, `SESSION_SECRET`, `PORT=5000`, `NODE_ENV=development`
 - `client/.env`: `REACT_APP_API_URL=http://localhost:5000/api` (or rely on CRA proxy if matching `PORT`)
 
 ---
@@ -95,6 +96,24 @@
   - Created `.github/workflows/keep-alive.yml` running every 6 hours (`0 */6 * * *`) plus `workflow_dispatch`, curling `https://slot-booking-lime.vercel.app/api/health` with `--fail` so Supabase stays active via `SELECT COUNT(*)::int AS configs FROM public.slot_configs`.
   - Fixed Supabase project-ref typo (`lsyvbsfnnppdjcbiikasn` → `lsyvbsfnnpdjcbiikasn`) in `skills.md` and `context.md`.
   - Added `supabase/.temp/` to `.gitignore`.
+- **2026-12-24T00:38+05:30 — Server-Side Admin Authentication (`fix/2-admin-auth`)**
+  - Removed hardcoded admin credentials and `adminAuthenticated` flag from `client/src/components/AdminPanel.js`.
+  - Added `POST /api/admin/login` in `server/index.js` using SHA-256 + `crypto.timingSafeEqual` constant-time comparison against `ADMIN_USERNAME`/`ADMIN_EMAIL` and `ADMIN_PASSWORD`.
+  - Added HMAC-SHA256 signed token issuance/verification (`SESSION_SECRET`, default 8h TTL) and `requireAdminAuth` middleware protecting all `/api/admin/*` routes (`GET/DELETE /api/admin/bookings`, `/api/admin/export`, `/api/admin/stats`, `GET/PUT /api/admin/config`).
+  - Updated `client/src/services/api.js` and `client/src/components/AdminPanel.js` to attach `Authorization: Bearer <token>` on admin requests, handle `401` by clearing token and returning to the login screen.
+  - Verified: no hardcoded creds remaining (`grep`), `node --check server/index.js` passed, `npm run build` passed (exit code `0`, `148.28 kB` gzipped JS / `7.7 kB` CSS, 0 errors).
+- **2026-12-24T00:43+05:30 — Supabase Auth + `public.admin_users` + Rate Limiting (`fix/2-admin-auth`)**
+  - Installed `express-rate-limit` in `server/package.json` (`windowMs: 15m`, `limit: 5`, HTTP `429`).
+  - Added `supabase/migrations/20261224004200_admin_users.sql` and synced `public.admin_users` into `server/sql/schema.sql`.
+  - Replaced env-var HMAC auth in `server/index.js` with Supabase Auth REST calls (Node 22 native `fetch` against `/auth/v1/token?grant_type=password` and `/auth/v1/user`) + active `public.admin_users` DB check in both `/api/admin/login` and `requireAdminAuth`.
+  - Updated `client/src/components/AdminPanel.js` login input to Admin Email (`type="email"`) and handled both `401` and `403` by clearing token and returning to the login screen.
+  - Verified: `node --check server/index.js` passed, `npm run build` passed (exit code `0`, `148.3 kB` gzipped JS / `7.7 kB` CSS, 0 errors), and live rate-limit test on `POST /api/admin/login` returned `[503, 503, 503, 503, 503, 429]` (6th attempt blocked with HTTP `429`).
+- **2026-12-24T00:52+05:30 — Removed `SUPABASE_URL` / `SUPABASE_ANON_KEY` Dependency (`fix/2-admin-auth`)**
+  - Refactored `server/index.js` so `DATABASE_URL` (via `pg.Pool`) and `SESSION_SECRET` are the **only** required backend environment variables (zero external `fetch` calls).
+  - `POST /api/admin/login` now verifies passwords directly in Postgres with `crypt($2, u.encrypted_password)` (falling back to `extensions.crypt` on `42883`) joined against `auth.users` and `public.admin_users` (`is_active = true`), and issues an HMAC-SHA256 token signed with `SESSION_SECRET` (warns and uses an ephemeral fallback if unset).
+  - `requireAdminAuth` now verifies the HMAC token locally and confirms `public.admin_users.is_active = true` over `pg.Pool`.
+  - Removed `SUPABASE_URL` and `SUPABASE_ANON_KEY` from required env vars in `skills.md` and `context.md`.
+  - Verified: `grep` confirmed zero `SUPABASE_URL` / `SUPABASE_ANON_KEY` / `fetch(` in `server/index.js`, `node --check server/index.js` passed, `npm run build` passed (exit code `0`, `148.3 kB` gzipped JS / `7.7 kB` CSS, 0 errors), and rate-limit test returned `[503, 503, 503, 503, 503, 429]`.
 
 ---
 
