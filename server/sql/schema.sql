@@ -178,3 +178,28 @@ $$;
 -- Restrict RPC execution to service_role (backend only)
 REVOKE ALL ON FUNCTION public.create_booking_atomic(TEXT, TEXT, TEXT, TEXT, DATE, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.create_booking_atomic(TEXT, TEXT, TEXT, TEXT, DATE, TEXT) TO service_role;
+
+-- 6. Admin users allowlist (linked to Supabase auth.users)
+CREATE TABLE IF NOT EXISTS public.admin_users (
+  user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL UNIQUE,
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_users_active
+  ON public.admin_users (user_id, is_active);
+
+CREATE INDEX IF NOT EXISTS idx_admin_users_email_lower
+  ON public.admin_users (lower(email));
+
+ALTER TABLE public.admin_users ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "No public access to admin_users" ON public.admin_users;
+CREATE POLICY "No public access to admin_users"
+  ON public.admin_users
+  FOR ALL
+  TO anon, authenticated
+  USING (false)
+  WITH CHECK (false);
